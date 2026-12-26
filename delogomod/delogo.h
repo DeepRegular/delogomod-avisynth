@@ -27,8 +27,15 @@
 
 #include <windows.h>
 #include <math.h>
+#include <exception>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
 #include "avisynth.h"
 #include "logo.h"
+#include "kernel.h"
 #include "script.cpp"
 
 enum {
@@ -43,272 +50,140 @@ enum {
 /// for EraseLOGO
 struct Erase {
 	static const char *Name(void){ return "EraseLOGOmod"; }
+	enum { ERASE = 1 };
 };
 /// for AddLOGO
 struct Add {
 	static const char *Name(void){ return "AddLOGOmod"; }
+	enum { ERASE = 0 };
+};
+//@}
+
+/// 配列ポインタ管理用auto_ptr
+template<class T>
+class aptr{
+	T *ptr;
+	aptr(const aptr<T> &);
+public:
+	aptr(void):ptr(NULL){}
+	~aptr(){ delete[] ptr; }
+	aptr<T> &operator =(T *t){
+		delete[] ptr; ptr=t; return *this;
+	}
+	aptr<T> &operator =(aptr<T> &t){
+		delete[] ptr; ptr=t.ptr; t.ptr=NULL; return *this;
+	}
+	T* get(void){ return ptr; }
+	bool operator ==(T* t){ return ptr==t; }
 };
 
-//@}
 /*****************************************************************************/
-/** 基底クラス
+/** One logo of the file, converted for the color space. Never changes once
+ *	it has been loaded, so filters and threads can share it.
  */
-template <class TYPE,class COLOR>
-class deLOGO : public GenericVideoFilter {
-protected:
-	/// 配列ポインタ管理用auto_ptr
-	template<class T>
-	class aptr{
-		T *ptr;
-	public:
-		aptr(void):ptr(NULL){}
-		aptr(T *t):ptr(t){}
-		~aptr(){ delete[] ptr; }
-		aptr<T> &operator =(T *t){
-			delete[] ptr; ptr=t; return *this;
-		}
-		aptr<T> &operator =(aptr<T> &t){
-			delete[] ptr; ptr=t.ptr; t.ptr=NULL; return *this;
-		}
-		T* get(void){ return ptr; }
-		aptr<T> &ref(void){ return *this; }
-		bool operator ==(T* t){ return ptr==t; }
-		bool operator !(void){ return !ptr; }
-	};
-	//::LOGO_HEADER lgh;
-	::LOGO_HEADER *lghs;
-	//aptr<typename COLOR::LOGO_PIXEL> logodata;
-	aptr<typename COLOR::LOGO_PIXEL> *logodatas;
-	int pos_x, pos_y, depth, y, u, v;
-	int start, fadein, fadeout,fieldi,fieldo, end;
-	int logostart,logoend,loop_mode;	
+template <class COLOR>
+class Logo {
 public:
-	deLOGO(const PClip &clip,const char *logofile,const char *logoname,
-				int _pos_x,int _pos_y,int _depth,int _y,int _u,int _v,
-				int _start,int _fadein,int _fadeout,int _fieldi,int _fieldo,int _end,int _logostart,int _logoend,int _loop_mode,const char *script,
-				IScriptEnvironment *env)
-		: GenericVideoFilter(clip), pos_x(_pos_x),pos_y(_pos_y),depth(_depth),y(_y),u(_u),v(_v),
-		start(_start),fadein(_fadein),fadeout(_fadeout),fieldi(_fieldi),fieldo(_fieldo), end(_end),logostart(_logostart),logoend(_logoend),loop_mode(_loop_mode)
+	/// Range of the samples in a row that are not fully transparent
+	struct Span { int first, last; };
+	/// One plane of the logo
+	struct Plane {
+		const LogoSample *data;
+		int pitch;
+		std::vector<Span> rows;
+	};
+	::LOGO_HEADER lgh;
+	Plane planes[COLOR::NUM_PLANES];
+	bool fits_avx2[2];	///< [0]: AddLOGO, [1]: EraseLOGO
+
+	/// How to modify the logo
+	struct Adjust { int pos_x, pos_y, depth, y, u, v; };
+
+	/// h の現在位置からピクセル情報を読み込む
+	Logo(HANDLE h,const ::LOGO_HEADER &header,const Adjust &a) : lgh(header)
 	{
-		const VideoInfo &vi = clip->GetVideoInfo();
-		child->SetCacheHints(CACHE_NOTHING,0);
-
-		try{
-			ReadLogoData(logofile,script);
-
-
-		}
-		catch(const char *err){
-			env->ThrowError("%s: %s",TYPE::Name(),err);
-		}
-	}
-	~deLOGO(){
-		delete [] lghs;
-		lghs=NULL;
-		delete [] logodatas;
-		logodatas=NULL;
-		
-	}
-
-	PVideoFrame __stdcall GetFrame(int n,IScriptEnvironment *env);
-
-protected:
-
-	int logocount;
-
-
-
-	/// ロゴデータファイル読み込み
-	int *ReadLogoData(const char *logofile,const char *script)
-	{
-		class FILE_HANDLE{
-			HANDLE h;
-		public:
-			FILE_HANDLE(void):h(INVALID_HANDLE_VALUE){}
-			FILE_HANDLE(HANDLE _h):h(_h){}
-			~FILE_HANDLE(){
-				CloseHandle(h);
-			}
-			operator HANDLE(void){ return h; }
-			operator bool(void){ return h!=INVALID_HANDLE_VALUE; }
-			bool operator==(HANDLE hh){ return h==hh; }
-			bool operator!=(HANDLE hh){ return h!=hh; }
-		};
-
-		if(logofile==NULL){
-			throw "The logofile is not specified. - ロゴデータファイルが指定されていません";
-		}
-
-		// ファイルを開く
-		FILE_HANDLE hfile = CreateFile(logofile,GENERIC_READ,0,0,OPEN_EXISTING,
-									   FILE_ATTRIBUTE_NORMAL,NULL);
-		if(hfile==INVALID_HANDLE_VALUE){
-			throw "The logofile is not found. - ロゴデータファイルが見つかりません";
-		}
-		if(GetFileSize(hfile,NULL) < sizeof(LOGO_HEADER)+LOGO_FILE_HEADER_STR_SIZE){
-			throw "The logo file is irregular. -  ロゴデータファイルが不正です";
-		}
-
-		// ロゴデータ数取得
-		LOGO_FILE_HEADER lfh;
+		aptr<::LOGO_PIXEL> srcdata;
+		srcdata = new ::LOGO_PIXEL[(lgh.h+PAD_ROWS) * lgh.w]();
 		DWORD readed = 0;
-		SetFilePointer(hfile,0,0,FILE_BEGIN);
-		ReadFile(hfile,&lfh,sizeof(LOGO_FILE_HEADER),&readed,NULL);
-		if(readed!=sizeof(LOGO_FILE_HEADER)){
-			throw "Failed in reading logofile. - ロゴデータの読み込みに失敗しました";
+		ReadFile(h,srcdata.get(),DWORD(LOGO_PIXELSIZE(&lgh)),&readed,NULL);
+
+		// 位置、深度調節
+		if(a.pos_x!=0 || a.pos_y!=0 || a.depth!=LOGO_DEFAULT_DEPTH){
+			AdjustLogo(srcdata,lgh,a.pos_x,a.pos_y,a.depth);
 		}
-		logocount = SWAP_ENDIAN(lfh.logonum.l);
-
-		if(logoend > -1 && logoend + 1 < logocount)
-		{
-			logocount = logoend + 1;
+		// 色調節
+		if(a.y || a.u || a.v){
+			ColorTuning(srcdata,lgh,a.y,a.u,a.v);
 		}
-		if(logostart >= logocount  )
-		{
-			logostart = logocount - 1;
-		}
-		if(logoend<0)
-		{
-			logoend = logocount - 1;
-		}
-		
-		lghs = new ::LOGO_HEADER[logocount];
-	    logodatas = new aptr<typename COLOR::LOGO_PIXEL>[logocount];
-
-	
-
-		map<int,int> params;
-		map<int,int>::iterator itr;
-		SetParams(&params,script);	
-		int _dep;
-
-		for(int i=0;i<logocount;i++){
-			readed = 0;
-			ReadFile(hfile,&lghs[i],sizeof(LOGO_HEADER),&readed,NULL);
-			if(readed!=sizeof(LOGO_HEADER)){
-				throw "Failed in reading logofile. - ロゴデータの読み込みに失敗しました";
-			}
-
-			LOGO_PIXEL *ptr = new ::LOGO_PIXEL[lghs[i].h * lghs[i].w];
-			memset(ptr,0,LOGO_PIXELSIZE(&lghs[i]));
-			ReadFile(hfile,ptr,LOGO_PIXELSIZE(&lghs[i]),&readed,NULL);
-			aptr<::LOGO_PIXEL> srcdata= ptr;	
-
-			
-			itr = params.find(i);
-			if (itr != params.end())
-			{
-				_dep=itr->second;
-			}else
-			{
-				_dep=depth;
-			}
-
-			if(pos_x!=0 || pos_y!=0 || _dep!=LOGO_DEFAULT_DEPTH){
-				AdjustLogo(srcdata.ref(),i,pos_x,pos_y,_dep);
-			}
-			// 色調節
-			if(y || u || v){
-				ColorTuning(srcdata.ref(),i,y,u,v);
-			}
-
-			logodatas[i] = COLOR::Convert(srcdata.get(),lghs[i]);
-
-
-		}	
-
-		params.clear();
-		return 0;
+		// COLOR::Convertはロゴデータをnew[]して返す
+		logodata = COLOR::Convert(srcdata.get(),lgh);
+		PreparePlanes();
 	}
 
-	int SelectLogo(int n)
-	{		
-		if(n< start || (end < n && end>=start)){
-			return 0;
-		}		
+private:
+	/// Convert() can look a little past the last line of a logo
+	enum { PAD_ROWS = 4 };
 
-		int current,sel,range;
+	aptr<typename COLOR::LOGO_PIXEL> logodata;
 
-		current = n- start;
-
-		switch (loop_mode)
-		{
-		case 0:
-			sel = current+logostart;
-			break;
-		case 1:
-			range = logoend-logostart +1;
-			if(range<1)
-			{
-				range=1;
+	/// Find the visible part of each row, and whether the AVX2 code can be used
+	void PreparePlanes(void)
+	{
+		fits_avx2[0] = fits_avx2[1] = true;
+		const LogoSample *p = reinterpret_cast<const LogoSample *>(logodata.get());
+		for(int i=0;i<COLOR::NUM_PLANES;++i){
+			const int w = COLOR::ToSamples(i,lgh.w);
+			const int h = COLOR::ToLines(i,lgh.h);
+			planes[i].data = p;
+			planes[i].pitch = w;
+			planes[i].rows.resize(h);
+			for(int y=0;y<h;++y,p+=w){
+				Span s = {w,0};
+				for(int x=0;x<w;++x){
+					if(p[x].dp==0) continue;
+					if(s.last==0) s.first = x & ~3;	// YUY2 needs a multiple of 4
+					s.last = x+1;
+					// Every sane logo passes this, which is much quicker to check.
+					if(abs(p[x].dp)<=1000 && abs(p[x].c)<=4096) continue;
+					if(!FitsAVX2(false,p[x])) fits_avx2[0] = false;
+					if(!FitsAVX2(true,p[x])) fits_avx2[1] = false;
+				}
+				planes[i].rows[y] = s;
 			}
-
-			sel = logostart +(current%range);
-			break;
-				
-		default:
-			range = logoend-logostart;
-			if(range<1)
-			{
-				sel=logoend;
-				break;
-			}
-
-
-			if( (current/range)%2 ==0)
-			{
-				sel = logostart +(current%range);
-			}else
-			{
-				sel = logostart +(range - (current%range));
-			}
-
-
-			
-			break;
 		}
-			
-		
-
-		if(sel > logocount-1)
-		{
-			sel=logocount -1;
-		}	
-
-		return sel;
 	}
 
 	/// 位置・深度調節
-	void AdjustLogo(aptr<::LOGO_PIXEL> &logodata,int sel, int x,int y,int depth)
+	static void AdjustLogo(aptr<::LOGO_PIXEL> &logodata,::LOGO_HEADER &lgh,int x,int y,int depth)
 	{
 
 		int adjx,adjy;
 		if(x>=0){
-			lghs[sel].x = lghs[sel].x + int(x/4);
+			lgh.x = lgh.x + int(x/4);
 			adjx = x %4;
 		}
 		else{
-			lghs[sel].x = lghs[sel].x + int((x-3)/4);
+			lgh.x = lgh.x + int((x-3)/4);
 			adjx = (4+ (x%4)) %4;
 		}
 		if(y>=0){
-			lghs[sel].y = lghs[sel].y + int(y/4);
+			lgh.y = lgh.y + int(y/4);
 			adjy = y % 4;
 		}
 		else{
-			lghs[sel].y = lghs[sel].y + int((y-3)/4);
+			lgh.y = lgh.y + int((y-3)/4);
 			adjy = (4+ (y%4)) %4;
 		}
 
 		if(depth==LOGO_DEFAULT_DEPTH && adjx==0 && adjy==0) return;
 
-		int pitch = lghs[sel].w;
+		int pitch = lgh.w;
 		// 1/4単位調節のため、1増やす
-		int w = ++lghs[sel].w;
-		int h = ++lghs[sel].h;
+		int w = ++lgh.w;
+		int h = ++lgh.h;
 
 		aptr<::LOGO_PIXEL> dstdata;
-		dstdata = new ::LOGO_PIXEL[(lghs[sel].h+1) * (lghs[sel].w+1)];
+		dstdata = new ::LOGO_PIXEL[(lgh.h+PAD_ROWS) * (lgh.w+1)]();
 		if(dstdata==NULL){
 			throw "Failed on memory allocation. - メモリ確保に失敗しました";
 		}
@@ -478,11 +353,11 @@ protected:
 	}
 
 	/// 色調整
-	void ColorTuning(aptr<::LOGO_PIXEL> &logodata,int sel,int y,int u,int v)
+	static void ColorTuning(aptr<::LOGO_PIXEL> &logodata,::LOGO_HEADER &lgh,int y,int u,int v)
 	{
 		::LOGO_PIXEL* lgp = logodata.get();
-		for(int i=lghs[sel].h;i;--i){
-			for(int j=lghs[sel].w;j;--j){
+		for(int i=lgh.h;i;--i){
+			for(int j=lgh.w;j;--j){
 				lgp->y  += y * 16;
 				lgp->cb += u * 16;
 				lgp->cr += v * 16;
@@ -490,61 +365,286 @@ protected:
 			}
 		}
 	}	
-	static bool IsSkipYUY2(int mode,int dst_y,int i)
-	{		
-		switch (mode)
-		{
-			case 0: 		
-				return false;
-			case 1:			
-				return (dst_y+i)%2!=0;
-			default:
-				return (dst_y+i)%2==0;				
-		}
-	}
-	static bool IsSkipYV12(int mode,int dst_y,int i,bool uv)
+
+	static int Abs(int x){ return abs(x); }
+};
+
+/*****************************************************************************/
+/** The logos in use, so that filters reading the same file with the same
+ *	settings share them. A logo is freed with the last filter using it.
+ */
+template <class COLOR>
+class LogoCache {
+public:
+	typedef std::shared_ptr<const Logo<COLOR> > Ptr;
+
+	/// The logo at offset pos of the file, which file_id identifies
+	static Ptr Get(const std::string &file_id,HANDLE h,LONGLONG pos,
+				   const ::LOGO_HEADER &lgh,const typename Logo<COLOR>::Adjust &a)
 	{
-		
-		switch (mode)
-		{
-			case 0: 		
-				return false;
-		
-			case 1:
-			
-				if(uv)
-				{
-					if(dst_y%4==0)
-					{
-						return i%2==1;
-					}
-					else
-					{
-						return i%2==0;
-					}
-				}else
-				{
-					return i%2==1;
-				}
+		std::string key(file_id);
+		key.append(reinterpret_cast<const char *>(&pos),sizeof(pos));
+		key.append(reinterpret_cast<const char *>(&a),sizeof(a));
 
-			default:
-				if(uv)
-				{				
-					if(dst_y%4==0)
-					{
-						return i%2==0;
-					}
-					else
-					{
-						return i%2==1;
-					}
-				}else
-				{
-					return i%2==0;
-				}
+		// Held while loading: another thread may want the same logo.
+		std::lock_guard<std::mutex> lock(mutex);
+		std::weak_ptr<const Logo<COLOR> > &entry = logos[key];
+		Ptr logo = entry.lock();
+		if(!logo){
+			LARGE_INTEGER li;
+			li.QuadPart = pos;
+			SetFilePointerEx(h,li,NULL,FILE_BEGIN);
+			logo = std::make_shared<const Logo<COLOR> >(h,lgh,a);
+			entry = logo;
+		}
+		return logo;
+	}
 
+	/// Forget the logos that have been freed
+	static void Purge(void)
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		for(auto it=logos.begin();it!=logos.end();){
+			if(it->second.expired()) it = logos.erase(it);
+			else ++it;
 		}
 	}
+
+private:
+	static inline std::mutex mutex;
+	static inline std::map<std::string,std::weak_ptr<const Logo<COLOR> > > logos;
+};
+
+/*****************************************************************************/
+/** 基底クラス
+ */
+template <class TYPE,class COLOR>
+class deLOGO : public GenericVideoFilter {
+protected:
+	/// logos[i]: ファイル内の (first_logo+i) 番目のロゴ
+	std::vector<typename LogoCache<COLOR>::Ptr> logos;
+	int first_logo;
+	int logocount;
+	int start, fadein, fadeout, fieldi, fieldo, end;
+	int logostart, logoend, loop_mode;
+	bool cpu_avx2;
+
+public:
+	deLOGO(const PClip &clip,const char *logofile,
+				int pos_x,int pos_y,int depth,int y,int u,int v,
+				int _start,int _fadein,int _fadeout,int _fieldi,int _fieldo,int _end,int _logostart,int _logoend,int _loop_mode,const char *script,
+				IScriptEnvironment *env)
+		: GenericVideoFilter(clip), first_logo(0), logocount(0),
+		start(_start),fadein(_fadein),fadeout(_fadeout),fieldi(_fieldi),fieldo(_fieldo),end(_end),
+		logostart(_logostart),logoend(_logoend),loop_mode(_loop_mode)
+	{
+		child->SetCacheHints(CACHE_NOTHING,0);
+		cpu_avx2 = (env->GetCPUFlags() & CPUF_AVX2)!=0;
+
+		const typename Logo<COLOR>::Adjust adjust = {pos_x,pos_y,depth,y,u,v};
+		std::string error;
+		try{
+			ReadLogoData(logofile,adjust,script);
+		}
+		catch(const char *err){
+			error = err;
+		}
+		catch(const std::exception &e){	// out of memory, or a number in script is too large
+			error = e.what();
+		}
+		if(!error.empty()){
+			env->ThrowError("%s: %s",TYPE::Name(),env->SaveString(error.c_str()));
+		}
+	}
+	~deLOGO(){}
+
+	PVideoFrame __stdcall GetFrame(int n,IScriptEnvironment *env);
+
+	/// GetFrame() only reads the members, so all threads can share one instance.
+	int __stdcall SetCacheHints(int cachehints,int frame_range)
+	{
+		return cachehints==CACHE_GET_MTMODE ? MT_NICE_FILTER : 0;
+	}
+
+protected:
+	/// ロゴデータファイル読み込み
+	void ReadLogoData(const char *logofile,typename Logo<COLOR>::Adjust adjust,const char *script)
+	{
+		class FILE_HANDLE{
+			HANDLE h;
+		public:
+			FILE_HANDLE(void):h(INVALID_HANDLE_VALUE){}
+			FILE_HANDLE(HANDLE _h):h(_h){}
+			~FILE_HANDLE(){
+				if(h!=INVALID_HANDLE_VALUE) CloseHandle(h);
+			}
+			operator HANDLE(void){ return h; }
+			operator bool(void){ return h!=INVALID_HANDLE_VALUE; }
+			bool operator==(HANDLE hh){ return h==hh; }
+			bool operator!=(HANDLE hh){ return h!=hh; }
+		};
+
+		if(logofile==NULL){
+			throw "The logofile is not specified. - ロゴデータファイルが指定されていません";
+		}
+
+		// ファイルを開く
+		FILE_HANDLE hfile = CreateFile(logofile,GENERIC_READ,FILE_SHARE_READ,0,OPEN_EXISTING,
+									   FILE_ATTRIBUTE_NORMAL,NULL);
+		if(hfile==INVALID_HANDLE_VALUE){
+			throw "The logofile is not found. - ロゴデータファイルが見つかりません";
+		}
+		if(GetFileSize(hfile,NULL) < sizeof(LOGO_HEADER)+LOGO_FILE_HEADER_STR_SIZE){
+			throw "The logo file is irregular. -  ロゴデータファイルが不正です";
+		}
+
+		// ロゴデータ数取得
+		LOGO_FILE_HEADER lfh;
+		DWORD readed = 0;
+		SetFilePointer(hfile,0,0,FILE_BEGIN);
+		ReadFile(hfile,&lfh,sizeof(LOGO_FILE_HEADER),&readed,NULL);
+		if(readed!=sizeof(LOGO_FILE_HEADER)){
+			throw "Failed in reading logofile. - ロゴデータの読み込みに失敗しました";
+		}
+		logocount = SWAP_ENDIAN(lfh.logonum.l);
+		if(logocount<=0){
+			throw "The logo file is irregular. -  ロゴデータファイルが不正です";
+		}
+
+		if(logoend > -1 && logoend + 1 < logocount)
+		{
+			logocount = logoend + 1;
+		}
+		if(logostart >= logocount  )
+		{
+			logostart = logocount - 1;
+		}
+		if(logoend<0)
+		{
+			logoend = logocount - 1;
+		}
+
+		map<int,int> params;
+		SetParams(&params,script);
+
+		const std::string file_id = FileId(hfile,logofile);
+		const int depth = adjust.depth;
+		first_logo = logostart;	// SelectLogo() never goes below this
+		LogoCache<COLOR>::Purge();
+
+		LONGLONG pos = sizeof(LOGO_FILE_HEADER);
+		for(int i=0;i<logocount;i++){
+			::LOGO_HEADER lgh;
+			LARGE_INTEGER li;
+			li.QuadPart = pos;
+			readed = 0;
+			SetFilePointerEx(hfile,li,NULL,FILE_BEGIN);
+			ReadFile(hfile,&lgh,sizeof(LOGO_HEADER),&readed,NULL);
+			if(readed!=sizeof(LOGO_HEADER)){
+				throw "Failed in reading logofile. - ロゴデータの読み込みに失敗しました";
+			}
+			if(lgh.w<=0 || lgh.h<=0){
+				throw "The logo file is irregular. -  ロゴデータファイルが不正です";
+			}
+			pos += sizeof(LOGO_HEADER);
+			if(i>=first_logo){
+				map<int,int>::iterator itr = params.find(i);
+				adjust.depth = itr!=params.end() ? itr->second : depth;
+				logos.push_back(LogoCache<COLOR>::Get(file_id,hfile,pos,lgh,adjust));
+			}
+			pos += LOGO_PIXELSIZE(&lgh);
+		}
+	}
+
+	/// Identifies the file and its contents; an overwritten file gets a new one
+	static std::string FileId(HANDLE h,const char *logofile)
+	{
+		char path[4096];
+		DWORD len = GetFullPathNameA(logofile,sizeof(path),path,NULL);
+		std::string id = len>0 && len<sizeof(path) ? std::string(path,len) : std::string(logofile);
+		id += '\0';
+		BY_HANDLE_FILE_INFORMATION info;
+		memset(&info,0,sizeof(info));
+		GetFileInformationByHandle(h,&info);
+		const DWORD v[] = {
+			info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+			info.nFileSizeHigh, info.nFileSizeLow,
+			info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime,
+		};
+		id.append(reinterpret_cast<const char *>(v),sizeof(v));
+		return id;
+	}
+
+	int SelectLogo(int n)
+	{		
+		if(n< start || (end < n && end>=start)){
+			return 0;
+		}		
+
+		int current,sel,range;
+
+		current = n- start;
+
+		switch (loop_mode)
+		{
+		case 0:
+			sel = current+logostart;
+			break;
+		case 1:
+			range = logoend-logostart +1;
+			if(range<1)
+			{
+				range=1;
+			}
+
+			sel = logostart +(current%range);
+			break;
+				
+		default:
+			range = logoend-logostart;
+			if(range<1)
+			{
+				sel=logoend;
+				break;
+			}
+
+
+			if( (current/range)%2 ==0)
+			{
+				sel = logostart +(current%range);
+			}else
+			{
+				sel = logostart +(range - (current%range));
+			}
+
+
+			
+			break;
+		}
+			
+		
+
+		if(sel > logocount-1)
+		{
+			sel=logocount -1;
+		}	
+
+		return sel;
+	}
+
+	/// 片フィールド処理で飛ばす行か（lineは画面上の行番号）
+	static bool IsSkip(int mode,int line)
+	{
+		switch(mode){
+		case 0:
+			return false;
+		case 1:
+			return line%2!=0;
+		default:
+			return line%2==0;
+		}
+	}
+
 	/// フェードによる深度計算
 	int CalcFade(int n)
 	{
@@ -554,20 +654,62 @@ protected:
 		if(n < start+fadein){			// フェードイン
 			return ((n - start)*2 +1)*LOGO_FADE_MAX / (fadein *2);
 		}
-		else if(n > end-fadeout && end>=0){		// フェードアウト
+		else if(n > end-fadeout && end>=0 && fadeout!=0){		// フェードアウト
 			return ((end - n)*2 +1)*LOGO_FADE_MAX / (fadeout *2);
 		}
 		// 通常
 		return LOGO_FADE_MAX;
 	}
-
-	int Abs(int x){ return abs(x); }
-	int Clamp(int n, int l, int h){	return min(max(n,l),h); }
-
-	int YtoAUY(int y){ return ((y*1197)>>6) - 299; }
-	int CtoAUC(int c){ return (c*4681 - 128*4681 +164)>>8; }
-	int AUYtoY(int y){ return Clamp((y*219 + 383 + (16<<12))>>12,0,255);}
-	int AUCtoC(int c){ return Clamp((c*7 + 2048*7 + 66 + (16<<7))>>7,0,255); }
 };
 
+/*---------------------------------------------------------------------------*/
+template <class TYPE,class COLOR>
+PVideoFrame __stdcall deLOGO<TYPE,COLOR>::GetFrame(int n,IScriptEnvironment *env)
+{
+	PVideoFrame frame(child->GetFrame(n,env));
 
+	int fade = CalcFade(n);
+	if(fade==0) return frame;
+
+	const Logo<COLOR> &logo = *logos[SelectLogo(n)-first_logo];
+	const ::LOGO_HEADER &lgh = logo.lgh;
+
+	// x, y, w, h of the logo and w, h of the frame are all even where COLOR
+	// subsamples the chroma
+	const int left   = max(int(lgh.x),0);
+	const int top    = max(int(lgh.y),0);
+	const int right  = min(lgh.x+lgh.w, COLOR::Width(frame));
+	const int bottom = min(lgh.y+lgh.h, frame->GetHeight());
+	if(left>=right || top>=bottom) return frame;	// 画面外
+
+	env->MakeWritable(&frame);
+
+	const int fmode = (n==start)?fieldi:(n==end)?fieldo:0;
+	const bool avx2 = cpu_avx2 && logo.fits_avx2[TYPE::ERASE] && fade>0 && fade<=LOGO_FADE_MAX;
+	const LogoRowFunc row = TYPE::ERASE ? (avx2 ? EraseRow_AVX2 : EraseRow_C)
+										: (avx2 ? AddRow_AVX2 : AddRow_C);
+
+	for(int i=0;i<COLOR::NUM_PLANES;++i){
+		const typename Logo<COLOR>::Plane &plane = logo.planes[i];
+		const int id = COLOR::PlaneId(i);
+		const int pitch = frame->GetPitch(id);
+		// position of the logo in the frame; may be negative
+		const int x0 = COLOR::ToSamples(i,lgh.x);
+		const int y0 = COLOR::ToLines(i,lgh.y);
+		const int x1 = COLOR::ToSamples(i,left) - x0;
+		const int x2 = COLOR::ToSamples(i,right) - x0;
+		const int y1 = COLOR::ToLines(i,top) - y0;
+		const int y2 = COLOR::ToLines(i,bottom) - y0;
+
+		BYTE *dst = frame->GetWritePtr(id) + (y0+y1)*pitch;
+		for(int y=y1;y<y2;++y,dst+=pitch){
+			if(IsSkip(fmode,y0+y)) continue;
+			const int first = max(plane.rows[y].first,x1);
+			const int last  = min(plane.rows[y].last,x2);
+			if(first<last){
+				row(dst+x0+first, plane.data+y*plane.pitch+first, last-first, fade, COLOR::Kind(i));
+			}
+		}
+	}
+	return frame;
+}

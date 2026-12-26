@@ -49,7 +49,6 @@ public:
 	{
 		PClip clip(args[0].AsClip());
 		const char *logofile = args[LOGOFILE].AsString(NULL);
-		const char *logoname = NULL;
 
 		int  pos_x = args[POS_X].AsInt(0);
 		int  pos_y = args[POS_Y].AsInt(0);
@@ -90,14 +89,14 @@ public:
 		const VideoInfo& vi = clip->GetVideoInfo();
 
 		if(vi.IsYUY2()){
-			return new deLOGO<TYPE,YUY2>(clip,logofile,logoname,pos_x,pos_y,depth,yc_y,yc_u,yc_v,start,fadein,fadeout,fieldi,fieldo,end,logo_start,logo_end,loop_mode,script,env);
+			return new deLOGO<TYPE,YUY2>(clip,logofile,pos_x,pos_y,depth,yc_y,yc_u,yc_v,start,fadein,fadeout,fieldi,fieldo,end,logo_start,logo_end,loop_mode,script,env);
 		}
 		else if(vi.IsYV12()){
 			if(interlaced){
-				return new deLOGO<TYPE,YV12i>(clip,logofile,logoname,pos_x,pos_y,depth,yc_y,yc_u,yc_v,start,fadein,fadeout,fieldi,fieldo,end,logo_start,logo_end,loop_mode,script,env);
+				return new deLOGO<TYPE,YV12i>(clip,logofile,pos_x,pos_y,depth,yc_y,yc_u,yc_v,start,fadein,fadeout,fieldi,fieldo,end,logo_start,logo_end,loop_mode,script,env);
 			}
 			else{
-				return new deLOGO<TYPE,YV12p>(clip,logofile,logoname,pos_x,pos_y,depth,yc_y,yc_u,yc_v,start,fadein,fadeout,fieldi,fieldo,end,logo_start,logo_end,loop_mode,script,env);
+				return new deLOGO<TYPE,YV12p>(clip,logofile,pos_x,pos_y,depth,yc_y,yc_u,yc_v,start,fadein,fadeout,fieldi,fieldo,end,logo_start,logo_end,loop_mode,script,env);
 			}
 		}
 		else{
@@ -118,28 +117,16 @@ public:
 /** エクスポート関数
  */
 
-//const AVS_Linkage *AVS_linkage = NULL; 
-// 
-//extern "C" __declspec(dllexport) const char* __stdcall AvisynthPluginInit3(IScriptEnvironment* env, const AVS_Linkage* const vectors) 
-//{ 
-//	AVS_linkage = vectors; 
-//	typedef deLOGO_Create<Add> AddLOGO; 
-//	typedef deLOGO_Create<Erase> EraseLOGO; 
-//
-//	env->AddFunction(EraseLOGO::Name(),EraseLOGO::Params(),EraseLOGO::Create,0);
-//	env->AddFunction(AddLOGO::Name(),AddLOGO::Params(),AddLOGO::Create,0);
-//
-//	return "DeLOGO plugin mod"; 
-//}
+const AVS_Linkage *AVS_linkage = NULL;
 
-extern "C" __declspec(dllexport) const char* __stdcall AvisynthPluginInit2(IScriptEnvironment* env)
+extern "C" __declspec(dllexport) const char* __stdcall AvisynthPluginInit3(IScriptEnvironment* env, const AVS_Linkage* const vectors)
 {
+	AVS_linkage = vectors;
 	typedef deLOGO_Create<Add> AddLOGO;
 	typedef deLOGO_Create<Erase> EraseLOGO;
 
 	env->AddFunction(EraseLOGO::Name(),EraseLOGO::Params(),EraseLOGO::Create,0);
 	env->AddFunction(AddLOGO::Name(),AddLOGO::Params(),AddLOGO::Create,0);
 
-	return "DeLOGO plugin mod"; 
+	return "DeLOGO plugin mod";
 }
-

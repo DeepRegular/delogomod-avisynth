@@ -18,10 +18,10 @@
 // Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA, or visit
 // http://www.gnu.org/copyleft/gpl.html .
 //
-// 改変バージョン by putin 2014
 //
+#ifndef ___YUY2_H
+#define ___YUY2_H
 
-#pragma once
 #include "logo.h"
 #include "delogo.h"
 
@@ -33,6 +33,14 @@ struct YUY2 {
 		short dp_y2, y2;
 		short dp_v,  v;
 	} LOGO_PIXEL;
+
+	/// Layout, for deLOGO::GetFrame. A sample is one byte, so two per pixel.
+	enum { NUM_PLANES = 1 };
+	static int PlaneId(int){ return 0; }
+	static SampleKind Kind(int){ return SAMPLE_YUY2; }
+	static int ToSamples(int,int x){ return x*2; }
+	static int ToLines(int,int y){ return y; }
+	static int Width(const PVideoFrame &frame){ return frame->GetRowSize()/2; }
 
 	static LOGO_PIXEL *Convert(::LOGO_PIXEL *src,::LOGO_HEADER &lgh)
 	{
@@ -49,7 +57,7 @@ struct YUY2 {
 			--srcw;
 		}
 
-		LOGO_PIXEL *p  = new LOGO_PIXEL[lgh.w/2 * lgh.h];
+		LOGO_PIXEL *p  = new LOGO_PIXEL[lgh.w/2 * lgh.h]();
 		if(p==NULL){
 			throw "Failed in memory allocation. - メモリ確保に失敗しました";
 		}
@@ -83,185 +91,4 @@ struct YUY2 {
 	}
 };
 
-/*****************************************************************************/
-/* GetFrame */
-
-/// EraseLOGO YUY2
-template <>
-PVideoFrame __stdcall deLOGO<Erase,YUY2>::GetFrame(int n,IScriptEnvironment *env)
-{
-	PVideoFrame frame(child->GetFrame(n,env));
-
-	// フェードによる不透明度計算
-	int fade = CalcFade(n);
-	if(fade==0) return frame;
-
-	int sel = SelectLogo(n);
-
-	env->MakeWritable(&frame);
-
-	int logo_w = min(lghs[sel].w,frame->GetRowSize()-lghs[sel].x);	// lgh.w,lgh.xは必ず偶数
-	int logo_h = min(lghs[sel].h,frame->GetHeight()-lghs[sel].y);
-
-	int dst_x = lghs[sel].x;
-	int dst_y = lghs[sel].y;
-	int logo_x =0;
-	int logo_y =0;
-	if(dst_x<0){
-		logo_x = -dst_x;
-		logo_w -= logo_x;
-		dst_x = 0;
-	}
-	if(dst_y<0){
-		logo_y = -dst_y;
-		logo_h -= logo_y;
-		dst_y = 0;
-	}
-	if(logo_w<=0 || logo_h<=0) return frame;	// 画面外
-
-	const int logo_pitch = lghs[sel].w /2;
-	const int logo_pitch_r = logo_pitch - logo_w /2;
-	const int dst_pitch = frame->GetPitch();
-	const int dst_pitch_r = dst_pitch - logo_w*2;
-
-	BYTE *dst = frame->GetWritePtr() + dst_x * 2 + dst_pitch * dst_y;
-	YUY2::LOGO_PIXEL *lgp = logodatas[sel].get() + logo_x/2 + logo_pitch * logo_y;
-
-	int fmode=(n==start)?fieldi:(n==end)?fieldo:0;	
-	bool skip;
-
-	for(int i=0;i<logo_h;++i){
-		skip =IsSkipYUY2(fmode,dst_y,i);
-		if(!skip)
-		{
-			for(int j=logo_w/2;j;--j){
-				// Y1
-				int dp = (lgp->dp_y1 * fade +LOGO_FADE_MAX/2)/ LOGO_FADE_MAX;
-				if(dp){
-					if(dp==LOGO_MAX_DP) --dp;
-					dst[0] = AUYtoY((YtoAUY(dst[0])*LOGO_MAX_DP
-									 - lgp->y1*dp +(LOGO_MAX_DP-dp)/2) / (LOGO_MAX_DP-dp));
-				}
-				// U : Cb
-				dp = (lgp->dp_u * fade +LOGO_FADE_MAX/2)/ LOGO_FADE_MAX;
-				if(dp){
-					if(dp==LOGO_MAX_DP) --dp;
-					dst[1] = AUCtoC((CtoAUC(dst[1])*LOGO_MAX_DP
-									 - lgp->u*dp +(LOGO_MAX_DP-dp)/2) / (LOGO_MAX_DP-dp));
-				}
-				// Y2
-				dp = (lgp->dp_y2 * fade +LOGO_FADE_MAX/2)/ LOGO_FADE_MAX;
-				if(dp){
-					if(dp==LOGO_MAX_DP) --dp;
-					dst[2] = AUYtoY((YtoAUY(dst[2])*LOGO_MAX_DP
-									 - lgp->y2*dp +(LOGO_MAX_DP-dp)/2) / (LOGO_MAX_DP-dp));
-				}
-				// V : Cr
-				dp = (lgp->dp_v * fade +LOGO_FADE_MAX/2)/ LOGO_FADE_MAX;
-				if(dp){
-					if(dp==LOGO_MAX_DP) --dp;
-					dst[3] = AUCtoC((CtoAUC(dst[3])*LOGO_MAX_DP
-									 - lgp->v*dp +(LOGO_MAX_DP-dp)/2) / (LOGO_MAX_DP-dp));
-				}
-				dst += 4;
-				lgp += 1;
-			}
-			dst += dst_pitch_r;
-			lgp += logo_pitch_r;
-		}else{
-			dst += dst_pitch;
-			lgp += logo_pitch;
-		}
-
-	}
-	return frame;
-}
-
-
-/// AddLOGO YUY2
-template <>
-PVideoFrame __stdcall deLOGO<Add,YUY2>::GetFrame(int n,IScriptEnvironment *env)
-{
-	PVideoFrame frame(child->GetFrame(n,env));
-
-	int fade = CalcFade(n);
-	if(fade==0) return frame;
-
-	int sel = SelectLogo(n);
-
-	env->MakeWritable(&frame);
-
-	int logo_w = min(lghs[sel].w,frame->GetRowSize()-lghs[sel].x);	// lgh.w,lgh.xは必ず偶数
-	int logo_h = min(lghs[sel].h,frame->GetHeight()-lghs[sel].y);
-
-	int dst_x = lghs[sel].x;
-	int dst_y = lghs[sel].y;
-	int logo_x =0;
-	int logo_y =0;
-	if(dst_x<0){
-		logo_x = -dst_x;
-		logo_w -= logo_x;
-		dst_x = 0;
-	}
-	if(dst_y<0){
-		logo_y = -dst_y;
-		logo_h -= logo_y;
-		dst_y = 0;
-	}
-	if(logo_w<=0 || logo_h<=0) return frame;	// 画面外
-
-	const int logo_pitch = lghs[sel].w /2;
-	const int logo_pitch_r = logo_pitch - logo_w /2;
-	const int dst_pitch = frame->GetPitch();
-	const int dst_pitch_r = dst_pitch - logo_w*2;
-
-	BYTE *dst = frame->GetWritePtr() + dst_x * 2 + dst_pitch * dst_y;
-	YUY2::LOGO_PIXEL *lgp = logodatas[sel].get() + logo_x/2 + logo_pitch * logo_y;
-
-	int fmode=(n==start)?fieldi:(n==end)?fieldo:0;	
-	bool skip;
-
-	for(int i=0;i<logo_h;++i){
-		skip =IsSkipYUY2(fmode,dst_y,i);
-		if(!skip)
-		{
-			for(int j=logo_w/2;j;--j){
-				// Y1
-				int dp =(lgp->dp_y1 * fade +LOGO_FADE_MAX/2) / LOGO_FADE_MAX;
-				if(dp){
-					dst[0] = AUYtoY((YtoAUY(dst[0])*(LOGO_MAX_DP-dp) + lgp->y1*dp
-									 + LOGO_MAX_DP/2) / LOGO_MAX_DP);
-				}
-				// U : Cb
-				dp =(lgp->dp_u * fade +LOGO_FADE_MAX/2)/ LOGO_FADE_MAX;
-				if(dp){
-					dst[1] = AUCtoC((CtoAUC(dst[1])*(LOGO_MAX_DP-dp) + lgp->u*dp
-									 + LOGO_MAX_DP/2) / LOGO_MAX_DP);
-				}
-				// Y2
-				dp = (lgp->dp_y2 * fade +LOGO_FADE_MAX/2)/ LOGO_FADE_MAX;
-				if(dp){
-					dst[2] = AUYtoY((YtoAUY(dst[2])*(LOGO_MAX_DP-dp) + lgp->y2*dp
-									 + LOGO_MAX_DP/2) / LOGO_MAX_DP);
-				}
-				// V : Cr
-				dp = (lgp->dp_v * fade +LOGO_FADE_MAX/2)/ LOGO_FADE_MAX;
-				if(dp){
-					dst[3] = AUCtoC((CtoAUC(dst[3])*(LOGO_MAX_DP-dp) + lgp->v*dp
-									 + LOGO_MAX_DP/2) / LOGO_MAX_DP);
-				}
-				dst += 4;
-				lgp += 1;
-			}
-			dst += dst_pitch_r;
-			lgp += logo_pitch_r;
-		}else{
-			dst += dst_pitch;
-			lgp += logo_pitch;
-		}
-
-	}
-	return frame;
-}
-
-
+#endif
