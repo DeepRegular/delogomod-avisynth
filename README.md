@@ -3,7 +3,7 @@
 [English](#english)
 
 動く透過性ロゴを消す（または付ける）AviSynth プラグイン delogomod を、64bit の AviSynth+ 向けに速くしたものです。.ldp ファイルに入っているロゴを、上から順に 1 フレームずつ使います。
-元の DeLOGO は MakKi 氏、改変版の delogomod は putin 氏の作です。このリポジトリは、どちらの方による版でもありません。
+元の DeLOGO は MakKi 氏、改変版の delogomod は putin 氏の作です。このリポジトリは、どちらの方による版でもありません。元にしたのは 0009 で、配布ページは[putin 氏のブログ記事](http://putin999.blog.fc2.com/blog-entry-72.html)（[アーカイブ](https://web.archive.org/web/20240211013408/http://putin999.blog.fc2.com/blog-entry-72.html)）です。
 
 動かないロゴには [delogo-avisynth](https://github.com/DeepRegular/delogo-avisynth) を使ってください。
 
@@ -62,7 +62,7 @@ AviSynth の C++ インターフェースは MSVC の ABI が前提なので、M
 ## English
 
 delogomod, the AviSynth plugin that removes (or adds) animated translucent logos, made faster for 64-bit AviSynth+. It uses the logos stored in a .ldp file from top to bottom, one per frame.
-The original DeLOGO is by MakKi and the modified delogomod by putin. This is not a release by either of them. For logos that do not move, use [delogo-avisynth](https://github.com/DeepRegular/delogo-avisynth).
+The original DeLOGO is by MakKi and the modified delogomod by putin. This is not a release by either of them. It is based on version 0009, published in [putin's blog post](http://putin999.blog.fc2.com/blog-entry-72.html) ([archived copy](https://web.archive.org/web/20240211013408/http://putin999.blog.fc2.com/blog-entry-72.html)). For logos that do not move, use [delogo-avisynth](https://github.com/DeepRegular/delogo-avisynth).
 
 Unpack the zip from [Releases](https://github.com/DeepRegular/delogomod-avisynth/releases) and put `x64/delogomod.dll` in `plugins64+`. The functions and arguments are the same as in the original (see above). YV12 and YUY2 are supported.
 
