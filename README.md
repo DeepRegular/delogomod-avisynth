@@ -1,4 +1,4 @@
-# delogomod for AviSynth+（AVX2 / マルチスレッド対応版）
+# delogomod for AviSynth+（SIMD / マルチスレッド対応版）
 
 [English](#english)
 
@@ -24,7 +24,7 @@ AddLogomod(（引数は EraseLogomod と同じ）)
 
 ## 元の版からの変更点
 
-- ロゴの計算を AVX2 にしました。
+- ロゴの計算を SSE4.1・AVX・AVX2 にしました。使う命令は CPU に合わせて自動で選びます。
 - AviSynth+ のマルチスレッド（MT_NICE_FILTER）に対応しました。
 - 同じファイルを同じ設定で使う行は、何行あってもロゴデータを共有します。`logo_start` より前のロゴは読みません。
 - ロゴデータのファイルを、ほかのソフトが読んでいる間も開けるようにしました。
@@ -33,7 +33,7 @@ AddLogomod(（引数は EraseLogomod と同じ）)
 
 ロゴが画面内に収まっていれば、出力は元の x64 DLL と 1 バイトも変わりません。
 
-AVX2 のない CPU では、従来と同じ計算に切り替わります。結果は同じです。
+SSE4.1 もない CPU では、従来と同じ計算に切り替わります。どの処理でも結果は同じです。
 
 ## 速さとメモリ
 
@@ -66,7 +66,7 @@ The original DeLOGO is by MakKi and the modified delogomod by putin. This is not
 
 Unpack the zip from [Releases](https://github.com/DeepRegular/delogomod-avisynth/releases) and put `x64/delogomod.dll` in `plugins64+`. The functions and arguments are the same as in the original (see above). YV12 and YUY2 are supported.
 
-- The logo arithmetic uses AVX2. CPUs without it run the original arithmetic, with the same results.
+- The logo arithmetic uses SSE4.1, AVX or AVX2, whichever the CPU has. CPUs with none of them run the original arithmetic. The results are always the same.
 - Multithreading is supported (MT_NICE_FILTER).
 - Calls that use the same file with the same settings share the logo data. Logos before `logo_start` are not loaded.
 - The logo file can be opened while other programs are reading it.

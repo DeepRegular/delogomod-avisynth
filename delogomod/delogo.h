@@ -38,6 +38,13 @@
 #include "kernel.h"
 #include "script.cpp"
 
+/// The best vector code for this CPU, or NULL
+static inline const LogoKernel *PickKernel(int cpu)
+{
+	return (cpu & CPUF_AVX2) ? &kernel_avx2 : (cpu & CPUF_AVX) ? &kernel_avx
+		: (cpu & CPUF_SSE4_1) ? &kernel_sse41 : NULL;
+}
+
 enum {
 	LOGO_FADE_MAX = 256,	/// フェード時の不透明度最大値
 	LOGO_DEFAULT_DEPTH = 128,	/// 不透明度（深度）初期値
@@ -94,7 +101,7 @@ public:
 	};
 	::LOGO_HEADER lgh;
 	Plane planes[COLOR::NUM_PLANES];
-	bool fits_avx2[2];	///< [0]: AddLOGO, [1]: EraseLOGO
+	bool fits_simd[2];	///< [0]: AddLOGO, [1]: EraseLOGO
 
 	/// How to modify the logo
 	struct Adjust { int pos_x, pos_y, depth, y, u, v; };
@@ -126,10 +133,10 @@ private:
 
 	aptr<typename COLOR::LOGO_PIXEL> logodata;
 
-	/// Find the visible part of each row, and whether the AVX2 code can be used
+	/// Find the visible part of each row, and whether the vector code can be used
 	void PreparePlanes(void)
 	{
-		fits_avx2[0] = fits_avx2[1] = true;
+		fits_simd[0] = fits_simd[1] = true;
 		const LogoSample *p = reinterpret_cast<const LogoSample *>(logodata.get());
 		for(int i=0;i<COLOR::NUM_PLANES;++i){
 			const int w = COLOR::ToSamples(i,lgh.w);
@@ -145,8 +152,8 @@ private:
 					s.last = x+1;
 					// Every sane logo passes this, which is much quicker to check.
 					if(abs(p[x].dp)<=1000 && abs(p[x].c)<=4096) continue;
-					if(!FitsAVX2(false,p[x])) fits_avx2[0] = false;
-					if(!FitsAVX2(true,p[x])) fits_avx2[1] = false;
+					if(!FitsSimd(false,p[x])) fits_simd[0] = false;
+					if(!FitsSimd(true,p[x])) fits_simd[1] = false;
 				}
 				planes[i].rows[y] = s;
 			}
@@ -427,7 +434,7 @@ protected:
 	int logocount;
 	int start, fadein, fadeout, fieldi, fieldo, end;
 	int logostart, logoend, loop_mode;
-	bool cpu_avx2;
+	const LogoKernel *simd;	///< NULL: portable code
 
 public:
 	deLOGO(const PClip &clip,const char *logofile,
@@ -439,7 +446,7 @@ public:
 		logostart(_logostart),logoend(_logoend),loop_mode(_loop_mode)
 	{
 		child->SetCacheHints(CACHE_NOTHING,0);
-		cpu_avx2 = (env->GetCPUFlags() & CPUF_AVX2)!=0;
+		simd = PickKernel(env->GetCPUFlags());
 
 		const typename Logo<COLOR>::Adjust adjust = {pos_x,pos_y,depth,y,u,v};
 		std::string error;
@@ -685,9 +692,9 @@ PVideoFrame __stdcall deLOGO<TYPE,COLOR>::GetFrame(int n,IScriptEnvironment *env
 	env->MakeWritable(&frame);
 
 	const int fmode = (n==start)?fieldi:(n==end)?fieldo:0;
-	const bool avx2 = cpu_avx2 && logo.fits_avx2[TYPE::ERASE] && fade>0 && fade<=LOGO_FADE_MAX;
-	const LogoRowFunc row = TYPE::ERASE ? (avx2 ? EraseRow_AVX2 : EraseRow_C)
-										: (avx2 ? AddRow_AVX2 : AddRow_C);
+	const bool vector = simd && logo.fits_simd[TYPE::ERASE] && fade>0 && fade<=LOGO_FADE_MAX;
+	const LogoRowFunc row = TYPE::ERASE ? (vector ? simd->erase : EraseRow_C)
+										: (vector ? simd->add : AddRow_C);
 
 	for(int i=0;i<COLOR::NUM_PLANES;++i){
 		const typename Logo<COLOR>::Plane &plane = logo.planes[i];
